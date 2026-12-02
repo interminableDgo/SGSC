@@ -194,6 +194,30 @@ def test_request_is_written_to_ssnl_and_seen_by_executive(live):
     assert db.execute(text('SELECT COUNT(*) FROM Tbl_Beneficiarios WHERE ben_gen_curp=:c'), {'c': curp}).scalar() == 0
 
 
+def test_own_request_saves_cell_phone_in_beneficiary_record(live):
+    client, db = live
+    _, auth = cuenta(client)
+    perfil = {**PERFIL, 'curp': curp_nueva()}
+    assert client.put('/ciudadano/perfil', headers=auth, json=perfil).status_code == 200
+    datos = solicitud(beneficiario={'esTitular': True, 'nombres': '', 'primerApellido': '', 'segundoApellido': '',
+                                    'curp': '', 'relacion': ''})
+    r = client.post('/ciudadano/solicitudes', headers=auth, json={'idempotencia': str(uuid.uuid4()), 'solicitud': datos})
+    assert r.status_code == 201, r.text
+    sid = int(r.json()['folio'].split('#')[1])
+    ben = db.execute(text('SELECT solapoyo_beneficiarioid FROM Tbl_SolicitudesApoyo WHERE solapoyo_id=:id'), {'id': sid}).scalar()
+    telefonos = text('''SELECT t.phones_phone, c.descripcion FROM Tbl_Telefonos t
+      JOIN Cat_TipoTelefonos c ON c.id=t.phones_tipotelefono_id WHERE t.phones_beneficiario_id=:b AND t.is_active=1''')
+    # El expediente que ve el personal de SSNL muestra el celular de la persona.
+    assert db.execute(telefonos, {'b': ben}).all() == [('8112345678', 'Celular')]
+    # Al cambiarlo en «Mis datos» se actualiza el mismo registro, sin duplicarlo.
+    assert client.put('/ciudadano/perfil', headers=auth, json={**perfil, 'celular': '81 8765 4321'}).status_code == 200
+    assert db.execute(telefonos, {'b': ben}).all() == [('8187654321', 'Celular')]
+    # Borrar la cuenta también quita ese teléfono.
+    cid = db.execute(text('SELECT cuenta_id FROM ciudadano_solicitud WHERE solicitud_id=:id'), {'id': sid}).scalar()
+    svc.borrar_cuenta(db, cid)
+    assert db.execute(text('SELECT COUNT(*) FROM Tbl_Telefonos WHERE phones_beneficiario_id=:b'), {'b': ben}).scalar() == 0
+
+
 def test_request_validation(live):
     client, db = live
     _, auth = cuenta(client)

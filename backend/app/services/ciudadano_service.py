@@ -343,6 +343,26 @@ def beneficiario(db, nombres, apellidos, curp, ubicacion: UbicacionIn, salud: Sa
     return ben_id, clave_nac == ''
 
 
+def telefono_beneficiario(db, ben_id, celular):
+    """SSNL guarda los teléfonos del beneficiario en Tbl_Telefonos; el celular del perfil queda como «Celular»."""
+    numero = re.sub(r'[^0-9+]', '', celular or '')[:20]
+    if not numero:
+        return
+    tipo = catalogo(db, 'Cat_TipoTelefonos', 'Celular')
+    propio = db.execute(text('''SELECT phones_id FROM Tbl_Telefonos WHERE phones_beneficiario_id=:b
+      AND phones_tipotelefono_id=:t AND createdBy=:autor ORDER BY phones_id LIMIT 1'''),
+                        {'b': ben_id, 't': tipo, 'autor': AUTOR_APP}).scalar()
+    if propio:
+        db.execute(text('''UPDATE Tbl_Telefonos SET phones_phone=:n, is_active=1, updated=NOW(), updatedBy=:autor
+          WHERE phones_id=:id'''), {'n': numero, 'id': propio, 'autor': AUTOR_APP})
+        return
+    repetido = db.execute(text('''SELECT 1 FROM Tbl_Telefonos WHERE phones_beneficiario_id=:b AND phones_phone=:n
+      AND is_active=1'''), {'b': ben_id, 'n': numero}).first()
+    if not repetido:
+        db.execute(text('''INSERT INTO Tbl_Telefonos (phones_beneficiario_id,phones_tipotelefono_id,phones_phone,is_active,
+          createdBy,updatedBy) VALUES (:b,:t,:n,1,:autor,:autor)'''), {'b': ben_id, 't': tipo, 'n': numero, 'autor': AUTOR_APP})
+
+
 def solicitante(db, perfil: Perfil, es_titular, relacion):
     nacimiento, sexo, _ = datos_curp(perfil.curp)
     descripcion, otro = ('El mismo / Ella misma', None) if es_titular else parentesco(relacion, sexo)
@@ -413,6 +433,8 @@ def crear(db, cuenta_id, data: NuevaSolicitud):
     if s.tipoApoyo not in TIPO_APOYO:
         raise HTTPException(422, 'Selecciona un tipo de apoyo de la lista.')
     ben_id, nacio_fuera = beneficiario(db, nombres[:150], apellidos[:150], curp, s.ubicacion, s.salud, b.esTitular)
+    if b.esTitular:
+        telefono_beneficiario(db, ben_id, perfil.celular)
     sol_id = solicitante(db, perfil, b.esTitular, b.relacion)
     sid = db.execute(text('''INSERT INTO Tbl_SolicitudesApoyo (solapoyo_beneficiarioid,solapoyo_solicitanteid,
       solapoyo_enviadoporid,solapoyo_tipoapoyoid,solapoyo_descripcion,solapoyo_observaciones,solapoyo_statusid,
@@ -441,6 +463,12 @@ def actualizar_contacto(db, cuenta_id, perfil: Perfil):
       JOIN ciudadano_solicitud cs ON cs.solicitud_id=sa.solapoyo_id
       SET s.sol_telefono=:t, s.updatedBy=:autor WHERE cs.cuenta_id=:c'''),
                {'t': re.sub(r'[^0-9+]', '', perfil.celular)[:20], 'c': cuenta_id, 'autor': AUTOR_APP})
+    # El expediente de la propia persona (solicitudes «Para mí») también guarda su celular.
+    for (ben_id,) in db.execute(text('''SELECT DISTINCT sa.solapoyo_beneficiarioid FROM ciudadano_solicitud cs
+      JOIN Tbl_SolicitudesApoyo sa ON sa.solapoyo_id=cs.solicitud_id
+      JOIN Tbl_Beneficiarios b ON b.ben_id=sa.solapoyo_beneficiarioid
+      WHERE cs.cuenta_id=:c AND b.ben_gen_curp=:curp'''), {'c': cuenta_id, 'curp': perfil.curp}):
+        telefono_beneficiario(db, ben_id, perfil.celular)
 
 
 def borrar_cuenta(db, cuenta_id):
@@ -456,6 +484,10 @@ def borrar_cuenta(db, cuenta_id):
         db.execute(text('''DELETE FROM Tbl_Solicitantes WHERE sol_id=:id AND createdBy=:autor
           AND NOT EXISTS (SELECT 1 FROM Tbl_SolicitudesApoyo WHERE solapoyo_solicitanteid=:id)'''),
                    {'id': f['sol'], 'autor': AUTOR_APP})
+        db.execute(text('''DELETE FROM Tbl_Telefonos WHERE phones_beneficiario_id=:id AND createdBy=:autor
+          AND EXISTS (SELECT 1 FROM Tbl_Beneficiarios WHERE ben_id=:id AND createdBy=:autor)
+          AND NOT EXISTS (SELECT 1 FROM Tbl_SolicitudesApoyo WHERE solapoyo_beneficiarioid=:id)'''),
+                   {'id': f['ben'], 'autor': AUTOR_APP})
         db.execute(text('''DELETE FROM Tbl_Beneficiarios WHERE ben_id=:id AND createdBy=:autor
           AND NOT EXISTS (SELECT 1 FROM Tbl_SolicitudesApoyo WHERE solapoyo_beneficiarioid=:id)'''),
                    {'id': f['ben'], 'autor': AUTOR_APP})
