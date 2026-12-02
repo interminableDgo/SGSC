@@ -194,6 +194,85 @@ def test_request_is_written_to_ssnl_and_seen_by_executive(live):
     assert db.execute(text('SELECT COUNT(*) FROM Tbl_Beneficiarios WHERE ben_gen_curp=:c'), {'c': curp}).scalar() == 0
 
 
+class _Resultado:
+    def __init__(self, filas):
+        self.filas = filas
+
+    def scalar(self):
+        return self.filas[0][0] if self.filas else None
+
+    def first(self):
+        return self.filas[0] if self.filas else None
+
+    def mappings(self):
+        return self
+
+    def all(self):
+        return self.filas
+
+    def __iter__(self):
+        return iter(self.filas)
+
+
+class _BaseSimulada:
+    """Responde según el inicio de la consulta y registra cada sentencia ejecutada."""
+
+    def __init__(self, respuestas):
+        self.respuestas = respuestas
+        self.sentencias = []
+
+    def execute(self, consulta, params=None):
+        sql = ' '.join(str(consulta).split())
+        self.sentencias.append((sql, params or {}))
+        for inicio, filas in self.respuestas.items():
+            if sql.startswith(inicio):
+                return _Resultado(filas)
+        return _Resultado([])
+
+    def ejecutadas(self, inicio):
+        return [p for sql, p in self.sentencias if sql.startswith(inicio)]
+
+
+def test_cell_phone_is_added_to_beneficiary_record():
+    db = _BaseSimulada({'SELECT id FROM `Cat_TipoTelefonos`': [(2,)]})
+    svc.telefono_beneficiario(db, 89, '81 1234-5678')
+    alta = db.ejecutadas('INSERT INTO Tbl_Telefonos')
+    assert alta == [{'b': 89, 't': 2, 'n': '8112345678', 'autor': svc.AUTOR_APP}]
+
+
+def test_cell_phone_updates_the_app_record_instead_of_duplicating():
+    db = _BaseSimulada({'SELECT id FROM `Cat_TipoTelefonos`': [(2,)], 'SELECT phones_id': [(7,)]})
+    svc.telefono_beneficiario(db, 89, '8187654321')
+    assert db.ejecutadas('UPDATE Tbl_Telefonos') == [{'n': '8187654321', 'id': 7, 'autor': svc.AUTOR_APP}]
+    assert db.ejecutadas('INSERT INTO Tbl_Telefonos') == []
+
+
+def test_cell_phone_already_captured_by_staff_is_not_repeated():
+    db = _BaseSimulada({'SELECT id FROM `Cat_TipoTelefonos`': [(2,)], 'SELECT 1 FROM Tbl_Telefonos': [(1,)]})
+    svc.telefono_beneficiario(db, 89, '8112345678')
+    assert db.ejecutadas('INSERT INTO Tbl_Telefonos') == [] and db.ejecutadas('UPDATE Tbl_Telefonos') == []
+
+
+def test_empty_cell_phone_is_ignored():
+    db = _BaseSimulada({})
+    svc.telefono_beneficiario(db, 89, ' - ')
+    assert db.sentencias == []
+
+
+def test_profile_phone_change_reaches_own_beneficiary_record():
+    db = _BaseSimulada({'SELECT DISTINCT sa.solapoyo_beneficiarioid': [(89,)],
+                        'SELECT id FROM `Cat_TipoTelefonos`': [(2,)]})
+    svc.actualizar_contacto(db, 41, svc.Perfil(**{**PERFIL, 'celular': '81 8765 4321'}))
+    assert db.ejecutadas('UPDATE Tbl_Solicitantes')[0]['t'] == '8187654321'
+    assert db.ejecutadas('INSERT INTO Tbl_Telefonos')[0]['b'] == 89
+
+
+def test_deleting_account_removes_app_phones():
+    db = _BaseSimulada({'SELECT sa.solapoyo_id': [{'solapoyo_id': 582, 'ben': 89, 'sol': 101}]})
+    assert svc.borrar_cuenta(db, 41) == 1
+    assert db.ejecutadas('DELETE FROM Tbl_Telefonos') == [{'id': 89, 'autor': svc.AUTOR_APP}]
+
+
 def test_own_request_saves_cell_phone_in_beneficiary_record(live):
     client, db = live
     _, auth = cuenta(client)
