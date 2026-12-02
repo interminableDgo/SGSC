@@ -1226,7 +1226,12 @@ class _DashboardScreenState extends State<DashboardScreen> {
                           e.key,
                           style: const TextStyle(fontSize: 11, color: muted),
                         ),
-                        Text('${detail![e.value] ?? 'Sin información'}'),
+                        Text(
+                          e.value == 'fecha_registro' &&
+                                  shortDate(detail![e.value]).isNotEmpty
+                              ? shortDate(detail![e.value])
+                              : '${detail![e.value] ?? 'Sin información'}',
+                        ),
                       ],
                     ),
                   ),
