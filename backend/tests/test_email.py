@@ -114,3 +114,59 @@ def test_html_escapes_dynamic_url():
     html=render_reset_email('https://example.com/?q="<script>alert(1)</script>')
     assert '<script>' not in html
     assert '&lt;script&gt;' in html
+
+
+class _RespuestaRelevo:
+    def __init__(self, cuerpo):
+        self.cuerpo = cuerpo
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def read(self):
+        return self.cuerpo
+
+
+def _relevo(monkeypatch, cuerpo=b'{"ok": true}'):
+    """Relevo HTTPS simulado: guarda la petición en lugar de enviarla."""
+    import json
+    enviados = []
+
+    def urlopen(peticion, timeout=None):
+        enviados.append((peticion.full_url, json.loads(peticion.data.decode('utf-8'))))
+        return _RespuestaRelevo(cuerpo)
+    monkeypatch.setattr(auth_service.urllib.request, 'urlopen', urlopen)
+    monkeypatch.delenv('SMTP_HOST', raising=False)
+    monkeypatch.setenv('MAIL_RELAY_URL', 'https://script.google.com/macros/s/prueba/exec')
+    monkeypatch.setenv('MAIL_RELAY_SECRET', 'secreto-de-prueba')
+    monkeypatch.setenv('SMTP_FROM', 'SIESAS <siesas.notificaciones@gmail.com>')
+    monkeypatch.setenv('RESET_URL', 'https://sieasas.example/')
+    return enviados
+
+
+def test_relevo_https_envia_html_texto_y_logo_sin_smtp(monkeypatch):
+    enviados = _relevo(monkeypatch)
+    assert auth_service.mail_configured() and auth_service.smtp_configurado()
+    enviar(build_reset_message('persona@example.com', 'token-de-prueba'))
+    url, datos = enviados[0]
+    assert url.endswith('/exec') and datos['secret'] == 'secreto-de-prueba'
+    assert datos['to'] == 'persona@example.com' and datos['name'] == 'SIESAS'
+    assert 'reset_token=token-de-prueba' in datos['text'] and 'reset_token=token-de-prueba' in datos['html']
+    # El logo viaja aparte y el HTML apunta a su nuevo identificador.
+    assert [i['cid'] for i in datos['images']] == ['img0'] and 'cid:img0' in datos['html']
+
+
+def test_relevo_que_no_confirma_el_envio_falla(monkeypatch):
+    _relevo(monkeypatch, b'{"ok": false, "error": "forbidden"}')
+    with pytest.raises(RuntimeError):
+        enviar(build_reset_message('persona@example.com', 'token-de-prueba'))
+
+
+def test_sin_smtp_ni_relevo_no_hay_servicio(monkeypatch):
+    for nombre in ('SMTP_HOST', 'MAIL_RELAY_URL', 'MAIL_RELAY_SECRET'):
+        monkeypatch.delenv(nombre, raising=False)
+    monkeypatch.setenv('SMTP_FROM', 'siesas.notificaciones@gmail.com')
+    assert not auth_service.smtp_configurado()
