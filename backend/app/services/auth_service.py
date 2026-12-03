@@ -1,6 +1,9 @@
+import base64
+import json
 import os
 import smtplib
 import ssl
+import urllib.request
 from email.message import EmailMessage
 from email.utils import formataddr, formatdate, make_msgid, parseaddr
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -9,8 +12,14 @@ from fastapi import HTTPException
 from app.services.email_template import LOGO_PATH, render_reset_email, reset_plain_text
 
 
+def _transporte_configurado():
+    """Hay forma de enviar: servidor SMTP o relevo HTTPS (para alojamientos que bloquean los puertos SMTP)."""
+    relay = os.getenv('MAIL_RELAY_URL') and os.getenv('MAIL_RELAY_SECRET')
+    return bool((os.getenv('SMTP_HOST') or relay) and os.getenv('SMTP_FROM'))
+
+
 def mail_configured():
-    return bool(os.getenv('SMTP_HOST') and os.getenv('SMTP_FROM') and os.getenv('RESET_URL'))
+    return bool(_transporte_configurado() and os.getenv('RESET_URL'))
 
 
 def build_reset_message(address, token):
@@ -48,7 +57,7 @@ def send_reset(address, token):
 
 
 def smtp_configurado():
-    return bool(os.getenv('SMTP_HOST') and os.getenv('SMTP_FROM'))
+    return _transporte_configurado()
 
 
 def mensaje_codigo_ciudadano(address, codigo, minutos):
@@ -92,6 +101,10 @@ Mensaje automático. Nunca te pediremos tu contraseña por correo.
 
 
 def enviar(message):
+    relay = os.getenv('MAIL_RELAY_URL')
+    if relay:
+        _enviar_por_relevo(message, relay)
+        return
     secure = os.getenv('SMTP_SSL', 'false').lower() == 'true'
     host = os.environ['SMTP_HOST']
     port = int(os.getenv('SMTP_PORT', '465' if secure else '587'))
@@ -111,3 +124,44 @@ def _autenticar_y_enviar(smtp, message):
         smtp.login(os.environ['SMTP_USER'], os.environ.get('SMTP_PASSWORD', ''))
     smtp.send_message(message)
 
+
+def _enviar_por_relevo(message, url):
+    """Envía el mensaje mediante un relevo HTTPS (Google Apps Script de la cuenta remitente).
+
+    Sirve cuando el alojamiento bloquea los puertos SMTP. Las imágenes incrustadas se mandan
+    con identificadores simples y el HTML se ajusta para seguir apuntando a ellas.
+    """
+    texto = html = None
+    imagenes = []
+    for parte in message.walk():
+        if parte.is_multipart():
+            continue
+        tipo = parte.get_content_type()
+        if tipo == 'text/plain' and texto is None:
+            texto = parte.get_content()
+        elif tipo == 'text/html' and html is None:
+            html = parte.get_content()
+        elif parte.get_content_maintype() == 'image':
+            clave = f'img{len(imagenes)}'
+            imagenes.append({'cid': clave, 'original': (parte.get('Content-ID') or '').strip('<>'),
+                             'type': tipo, 'name': parte.get_filename() or clave,
+                             'data': base64.b64encode(parte.get_payload(decode=True)).decode('ascii')})
+    for imagen in imagenes:
+        if html and imagen['original']:
+            html = html.replace('cid:' + imagen['original'], 'cid:' + imagen['cid'])
+    nombre, _ = parseaddr(message['From'])
+    datos = {
+        'secret': os.environ['MAIL_RELAY_SECRET'],
+        'to': message['To'],
+        'subject': str(message['Subject']),
+        'text': texto or '',
+        'html': html,
+        'name': nombre or os.getenv('SMTP_FROM_NAME', 'SIESAS · Gobierno de Nuevo León'),
+        'images': [{k: v for k, v in i.items() if k != 'original'} for i in imagenes],
+    }
+    peticion = urllib.request.Request(url, data=json.dumps(datos).encode('utf-8'),
+                                      headers={'Content-Type': 'application/json'}, method='POST')
+    with urllib.request.urlopen(peticion, timeout=30) as respuesta:
+        cuerpo = json.loads(respuesta.read().decode('utf-8') or '{}')
+    if not cuerpo.get('ok'):
+        raise RuntimeError('El relevo de correo no confirmó el envío.')
